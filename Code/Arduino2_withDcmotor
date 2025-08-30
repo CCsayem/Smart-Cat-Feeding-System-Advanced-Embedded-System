@@ -1,0 +1,123 @@
+#include <WiFiNINA.h>
+#include <PubSubClient.h>
+#include <Servo.h>
+
+// Wi-Fi credentials
+const char* ssid = "MagentaWLAN-7EB9";  // Replace with your Wi-Fi network name
+const char* password = "83474239150014981011";  // Replace with your Wi-Fi password
+
+// MQTT broker details for Raspberry Pi
+const char* mqtt_server = "192.168.2.187";  // Raspberry Pi MQTT broker IP
+const int mqtt_port = 1883;
+const char* mqtt_user = "NULL";  // Optional, can be set if using a secured MQTT server
+const char* mqtt_password = "NULL";  // Optional
+
+// Servo control pin
+Servo myServo;
+const int servoPin = 9;  // Connect the servo to pin 9
+
+// LED Pin
+const int ledPin = 13;  // Pin for LED (built-in LED on Arduino)
+
+
+// Create WiFiClient and PubSubClient objects
+WiFiClient wifiClient;
+PubSubClient client(wifiClient);
+
+// Callback function for incoming messages
+void callback(char* topic, byte* payload, unsigned int length) {
+  Serial.print("Message arrived [");
+  Serial.print(topic);
+  Serial.print("] ");
+
+  String message;
+  for (int i = 0; i < length; i++) {
+    message += (char)payload[i];
+  }
+
+  Serial.println(message);
+
+  // Check if the received message is for the servo control
+  if (String(topic) == "catfeeder/servo/control") {
+    int angle = message.toInt();  // Convert received string to integer (servo angle)
+    if (angle >= 0 && angle <= 180) {
+      myServo.write(angle);  // Move the servo to the specified angle
+      Serial.print("Servo moved to: ");
+      Serial.println(angle);
+    }
+  }
+
+  // Check if the received message is for LED control
+  if (String(topic) == "catfeeder/led/control") {
+    if (message == "ON") {
+      digitalWrite(ledPin, HIGH);  // Turn the LED on
+      Serial.println("LED turned ON");
+    } else if (message == "OFF") {
+      digitalWrite(ledPin, LOW);  // Turn the LED off
+      Serial.println("LED turned OFF");
+    }
+  }
+}
+
+// Reconnect to MQTT broker if disconnected
+void reconnect() {
+  while (!client.connected()) {
+    Serial.print("Attempting MQTT connection...");
+    if (client.connect("ArduinoServoClient")) {
+      Serial.println("connected");
+      client.subscribe("catfeeder/servo/control");  // Subscribe to the control topic for servo
+      client.subscribe("catfeeder/led/control");   // Subscribe to the control topic for LED
+    } else {
+      Serial.print("failed, rc=");
+      Serial.print(client.state());
+      Serial.println(" try again in 5 seconds");
+      delay(5000);  // Retry every 5 seconds
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(9600);
+
+  // Initialize the servo motor
+  myServo.attach(servoPin);  // Attach the servo to pin 9
+  
+  // Initialize LED pin
+  pinMode(ledPin, OUTPUT);  // Set pin 11 as OUTPUT
+  
+  // Connect to Wi-Fi
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("Wi-Fi connected");
+
+  // Set up the MQTT client
+  client.setServer(mqtt_server, mqtt_port);
+  client.setCallback(callback);
+
+  // Start the servo at the middle position (default angle: 90)
+  myServo.write(90);
+}
+
+void loop() {
+  // Keep the MQTT connection alive and process incoming messages
+  if (!client.connected()) {
+    reconnect();
+  }
+  client.loop();  // Process incoming messages and maintain connection
+
+  // Control the servo using the terminal (Serial Monitor)
+  if (Serial.available()) {
+    int angle = Serial.parseInt();  // Read angle from terminal (Serial Monitor)
+    if (angle >= 0 && angle <= 180) {
+      myServo.write(angle);  // Move the servo to the specified angle
+      Serial.print("Servo moved to: ");
+      Serial.println(angle);
+
+      // Publish the new angle to the Raspberry Pi MQTT broker (to share with other clients)
+      client.publish("catfeeder/servo/angle", String(angle).c_str());
+    }
+  }
+}

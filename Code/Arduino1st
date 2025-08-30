@@ -1,0 +1,245 @@
+#include <WiFiNINA.h>
+#include <PubSubClient.h>
+#include <HX711.h>  // Library for load cell
+#include <Adafruit_MQTT.h>
+#include <Adafruit_MQTT_Client.h>
+#include <DHT.h>  // Library for DHT11
+
+// Wi-Fi credentials
+const char* ssid = "MagentaWLAN-7EB9";  // Replace with your Wi-Fi network name
+const char* password = "83474239150014981011";  // Replace with your Wi-Fi password
+
+// MQTT broker details for Raspberry Pi
+const char* mqtt_server = "192.168.2.188";  // Raspberry Pi MQTT broker IP
+const int mqtt_port = 1883;
+const char* mqtt_user = "NULL";  // Optional
+const char* mqtt_password = "NULL";  // Optional
+
+// Adafruit.IO details
+#define ADAFRUIT_IO_USERNAME "abu1"  // Replace with your Adafruit IO username
+#define ADAFRUIT_IO_KEY "aio_kGUL35NGGbbQdzkHRo4HBUewwC1f"  // Replace with your Adafruit IO key
+
+WiFiClient wifiClient;
+PubSubClient client(wifiClient);
+Adafruit_MQTT_Client mqtt(&wifiClient, "io.adafruit.com", 1883, ADAFRUIT_IO_USERNAME, ADAFRUIT_IO_KEY);
+
+// MQTT Feed for weight, temperature, humidity, and water level on Adafruit.IO
+Adafruit_MQTT_Publish weightFeed = Adafruit_MQTT_Publish(&mqtt, ADAFRUIT_IO_USERNAME "/feeds/catfeeder-food-weight");
+Adafruit_MQTT_Publish temperatureFeed = Adafruit_MQTT_Publish(&mqtt, ADAFRUIT_IO_USERNAME "/feeds/catfeeder-temperature");
+Adafruit_MQTT_Publish humidityFeed = Adafruit_MQTT_Publish(&mqtt, ADAFRUIT_IO_USERNAME "/feeds/catfeeder-humidity");
+Adafruit_MQTT_Publish waterLevelFeed = Adafruit_MQTT_Publish(&mqtt, ADAFRUIT_IO_USERNAME "/feeds/catfeeder-water-level");
+
+// Load cell pins
+const int LOADCELL_DOUT_PIN = 2;
+const int LOADCELL_SCK_PIN = 3;
+
+// DHT11 sensor setup
+#define DHT_PIN 4  // Pin where the DHT11 sensor is connected
+#define DHT_TYPE DHT11  // Specify DHT11 sensor type
+DHT dht(DHT_PIN, DHT_TYPE);
+
+// Ultrasonic sensor pins
+#define TRIG_PIN 5  // Trigger pin for ultrasonic sensor
+#define ECHO_PIN 6  // Echo pin for ultrasonic sensor
+
+// Calibration factor for load cell
+float calibration_factor = -7050.0; // You'll need to calibrate this
+
+HX711 scale;
+
+// Wi-Fi setup function
+void setup_wifi() {
+  delay(10);
+  Serial.println();
+  Serial.print("Connecting to Wi-Fi: ");
+  Serial.println(ssid);
+
+  WiFi.begin(ssid, password);
+
+  int retries = 0;
+  while (WiFi.status() != WL_CONNECTED && retries < 20) {
+    delay(500);
+    Serial.print(".");  // Print dot every 500ms to show progress
+    retries++;
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("");
+    Serial.println("Wi-Fi connected");
+    Serial.print("IP Address: ");
+    Serial.println(WiFi.localIP());
+  } else {
+    Serial.println("Failed to connect to Wi-Fi.");
+    Serial.println("Please check your SSID and password.");
+  }
+}
+
+// Callback function for incoming messages
+void callback(char* topic, byte* payload, unsigned int length) {
+  Serial.print("Message arrived [");
+  Serial.print(topic);
+  Serial.print("] ");
+  
+  String message;
+  for (int i = 0; i < length; i++) {
+    message += (char)payload[i];
+  }
+  Serial.println(message);
+  
+  // Example: Command to tare the scale (reset the weight sensor)
+  if (String(topic) == "catfeeder/food/command") {
+    if (message == "tare") {
+      scale.tare(); // Reset the scale to 0
+      Serial.println("Tare complete");
+    }
+  }
+}
+
+// Reconnect to MQTT broker
+void reconnect() {
+  while (!client.connected()) {
+    Serial.print("Attempting MQTT connection...");
+    if (client.connect("ArduinoFoodClient")) {
+      Serial.println("connected");
+      client.subscribe("catfeeder/food/command");
+    } else {
+      Serial.print("failed, rc=");
+      Serial.print(client.state());  // Log the error state here
+      Serial.println(" try again in 5 seconds");
+      delay(5000);  // Retry every 5 seconds
+    }
+  }
+}
+
+// Create a subscription to Raspberry Pi topic
+Adafruit_MQTT_Subscribe catfeederCommand = Adafruit_MQTT_Subscribe(&mqtt, ADAFRUIT_IO_USERNAME "/feeds/catfeeder/food/command");
+
+void setup() {
+  Serial.begin(9600);
+
+  // Initialize load cell
+  scale.begin(LOADCELL_DOUT_PIN, LOADCELL_SCK_PIN);
+  scale.set_scale(calibration_factor); // Adjust to calibration factor
+  scale.tare(); // Reset the scale to 0
+  
+  dht.begin();  // Initialize the DHT11 sensor
+  
+  // Initialize ultrasonic sensor pins
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  
+  setup_wifi();  // Connect to Wi-Fi
+  
+  client.setServer(mqtt_server, mqtt_port);
+  client.setCallback(callback);
+  mqtt.subscribe(&catfeederCommand); // Subscribe to Raspberry Pi MQTT broker
+  
+  // Connect to Adafruit.IO MQTT broker
+  mqtt.connect();
+}
+
+long getDistance() {
+  // Send pulse to trigger pin
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+
+  // Measure the pulse on the echo pin
+  long duration = pulseIn(ECHO_PIN, HIGH);
+  
+  // Calculate the distance
+  long distance = (duration * 0.0343) / 2;  // Speed of sound in cm/us, divided by 2 (round trip)
+  
+  return distance;
+}
+
+void loop() {
+  if (!client.connected()) {
+    reconnect();
+  }
+  client.loop();
+  
+  if (!mqtt.connected()) {
+    mqtt.connect();
+  }
+  mqtt.processPackets(10);
+  
+  static unsigned long lastPublish = 0;
+  if (millis() - lastPublish > 1000) { // Every 1 second
+    lastPublish = millis();
+    
+    // Get weight reading
+    float weight = scale.get_units(2); // Average of 5 readings
+    Serial.print("Weight: ");
+    Serial.print(weight);
+    Serial.println(" grams");
+    
+    // Publish weight to Raspberry Pi MQTT broker
+    client.publish("catfeeder/food/weight", String(weight).c_str());
+    
+    // Publish weight to Adafruit.IO
+    if (weightFeed.publish(String(weight).c_str())) {
+      Serial.println("Weight sent to Adafruit.IO");
+    } else {
+      Serial.println("Failed to send weight to Adafruit.IO");
+    }
+
+    // Get temperature and humidity readings from DHT11
+    float temperature = dht.readTemperature();  // Temperature in Celsius
+    float humidity = dht.readHumidity();        // Humidity in percentage
+
+    // Check if readings failed, then try again
+    if (isnan(temperature) || isnan(humidity)) {
+      Serial.println("Failed to read from DHT sensor!");
+    } else {
+      // Publish temperature to Adafruit IO
+      if (temperatureFeed.publish(String(temperature).c_str())) {
+        Serial.print("Temperature sent to Adafruit.IO: ");
+        Serial.println(temperature);
+      } else {
+        Serial.println("Failed to send temperature to Adafruit.IO");
+      }
+
+      // Publish humidity to Adafruit IO
+      if (humidityFeed.publish(String(humidity).c_str())) {
+        Serial.print("Humidity sent to Adafruit.IO: ");
+        Serial.println(humidity);
+      } else {
+        Serial.println("Failed to send humidity to Adafruit.IO");
+      }
+
+      // Publish temperature and humidity to Raspberry Pi MQTT broker
+      String tempHumidityMessage = "{\"temperature\":" + String(temperature) + ",\"humidity\":" + String(humidity) + "}";
+      client.publish("catfeeder/food/temperature_humidity", tempHumidityMessage.c_str());
+      Serial.print("Temperature and Humidity sent to Raspberry Pi: ");
+      Serial.println(tempHumidityMessage);
+    }
+
+    // Get water level using ultrasonic sensor
+    long distance = getDistance();
+    Serial.print("Water Level Distance: ");
+    Serial.println(distance);
+
+    // Publish water level to Raspberry Pi MQTT broker
+    client.publish("catfeeder/food/water_level", String(distance).c_str());
+
+    // Publish water level to Adafruit IO
+    if (waterLevelFeed.publish(String(distance).c_str())) {
+      Serial.print("Water Level sent to Adafruit.IO: ");
+      Serial.println(distance);
+    } else {
+      Serial.println("Failed to send water level to Adafruit.IO");
+    }
+  }
+  
+  // Optional: Serial monitor commands for calibration
+  if (Serial.available()) {
+    char temp = Serial.read();
+    if (temp == 't' || temp == 'T') {
+      scale.tare();
+      Serial.println("Tare complete");
+    }
+  }
+}
